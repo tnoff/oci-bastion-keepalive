@@ -1,19 +1,15 @@
 name: CI
 
-# Pull-request checks, ported from .gitlab-ci.yml's pr-check stage. Shared jobs
-# come from tnoff/github-workflows, SHA-pinned the same way the GitLab
-# `include:` refs were; Renovate's github-actions manager keeps the pins
-# current.
-#
-# Two jobs below are INLINE rather than reusable-workflow calls, and that is a
-# deliberate choice rather than an omission -- see each one.
+# Pull-request checks. One file per concern (this, cd.yml, scheduled.yml), and as few jobs as readable:
+# the lint-style checks share one job, each Python version is one job, and `CI result` is the one name the
+# branch ruleset requires. Shared logic comes from tnoff/github-workflows, SHA-pinned; Renovate's
+# github-actions manager keeps the pins current.
 
 on:
   pull_request:
 
-# One in-flight run per PR. Renovate force-pushes on rebase
-# (rebaseWhen: behind-base-branch), and without this every rebase leaves its
-# predecessor running to completion.
+# One in-flight run per PR. Renovate force-pushes on rebase (rebaseWhen: behind-base-branch), and without this
+# every rebase leaves its predecessor running to completion.
 concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -22,28 +18,32 @@ permissions:
   contents: read
 
 jobs:
-  # A PR that touches only catalog-info.yaml or renovate.json changes nothing any
-  # job here inspects: no source, no image input, no packaging metadata, no
-  # workflow. So all of them gate on this and CI reduces to the aggregate.
+
+  # Decides which checks a PR needs, from the files it changes. One output per group, because the groups
+  # differ: the tests do not care about the README, spellcheck does not care about the source.
   #
-  # This MUST stay a job-level `if:` and never become a workflow-level
-  # `paths-ignore`. The branch ruleset requires the `CI result` context;
-  # `paths-ignore` stops the whole workflow, so that context never reports at all
-  # -- and a required check that never reports blocks the PR forever, where a
-  # SKIPPED job scores as success. The two failure modes look nothing alike.
+  #   tests      rotate_session.py, pyproject.toml, tox.ini, .pylintrc*, .github/
+  #   spellcheck README.md, .spellcheck/, .github/
+  #   workflows  .github/
   #
-  # Two files, named exactly, anchored. Not a prefix, not a glob, not a
-  # deny-list of "things that feel unimportant": a list that grows by feel is one
-  # somebody eventually adds a file to that did matter.
+  # This is an ALLOW-list: a path not named here runs nothing. So a new top-level source directory (a move to
+  # src/, say) must be added to `tests` or its changes ship untested. The secret scan is not gated at all:
+  # a committed token is exactly what a docs-only PR can carry.
   #
-  # An empty or unreadable diff yields false, which runs everything.
-  metadata:
-    name: Detect metadata-only change
+  # This MUST stay a job-level `if:` on the jobs below and never become a workflow-level `paths:` filter. The
+  # branch ruleset requires the `CI result` context; `paths` stops the whole workflow, so that context never
+  # reports at all -- and a required check that never reports blocks the PR forever, where a SKIPPED job scores
+  # as success. The two failure modes look nothing alike.
+  #
+  # An empty diff runs everything. A git error fails this job (set -e), which fails `CI result`: the PR is
+  # blocked rather than quietly skipped.
+  changes:
+    name: Detect what changed
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     outputs:
-      only: ${{ steps.filter.outputs.only }}
+      tests: ${{ steps.filter.outputs.tests }}
+      spellcheck: ${{ steps.filter.outputs.spellcheck }}
+      workflows: ${{ steps.filter.outputs.workflows }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -58,147 +58,85 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --quiet origin "${BASE_REF}"
           FILES="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
-          ONLY=false
-          if [ -n "${FILES}" ]; then
-            OTHER="$(printf '%s\n' "${FILES}" | grep -vE '^(catalog-info\.yaml|renovate\.json)$' || true)"
-            [ -z "${OTHER}" ] && ONLY=true
-          fi
           echo "changed files:"
           printf '%s\n' "${FILES}" | sed -n 's/^/  /p'
-          echo "metadata-only: ${ONLY}"
-          echo "only=${ONLY}" >> "$GITHUB_OUTPUT"
 
-  secrets:
-    name: Scan for secrets
-    needs: metadata
-    if: needs.metadata.outputs.only != 'true'
-    uses: tnoff/github-workflows/.github/workflows/trufflehog.yml@b56606873ed2a7885779f3106a6beaeda4a30e28  # trufflehog-v1.0.3
+          # Sets the output to true when any changed file matches the pattern. No files at all means
+          # something is off (or an empty PR), so run everything.
+          flag() {
+            local name="$1" pattern="$2" value=false
+            if [ -z "${FILES}" ] || printf '%s\n' "${FILES}" | grep -qE "${pattern}"; then
+              value=true
+            fi
+            echo "${name}: ${value}"
+            echo "${name}=${value}" >> "$GITHUB_OUTPUT"
+          }
+          flag tests '^(rotate_session\.py$|pyproject\.toml$|tox\.ini$|\.pylintrc|\.github/)'
+          flag spellcheck '^(README\.md$|\.spellcheck/|\.github/)'
+          flag workflows '^\.github/'
+
+  # Secret scan and workflow contracts in one job (composite actions, so one runner and one checkout).
+  #
+  # The scan always runs. The contracts check runs when a workflow changed: it catches a `uses:` whose inputs
+  # or secrets no longer match the pinned callee. That mismatch fails the calling workflow at STARTUP -- no job
+  # is created, no check reports, and no `workflow_run` event fires -- so neither the checks list nor
+  # notify-failure.yml can see it. It is how one upstream secret rename left `Release` dead in nine repos for
+  # five days in September 2026.
+  checks:
+    name: Secrets and workflow contracts
+    needs: changes
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan for secrets
+        uses: tnoff/github-workflows/actions/trufflehog@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-trufflehog-v1.0.0
+
+      - name: Check workflow contracts
+        if: needs.changes.outputs.workflows == 'true'
+        uses: tnoff/github-workflows/actions/check-workflow-contracts@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-check-workflow-contracts-v1.0.0
 
   spellcheck:
     name: Spellcheck
-    needs: metadata
-    if: needs.metadata.outputs.only != 'true'
+    needs: changes
+    if: needs.changes.outputs.spellcheck == 'true'
     uses: tnoff/github-workflows/.github/workflows/spellcheck.yml@dce9b8ab971eefb58e7894d85180d76ffe684393  # spellcheck-v1.1.0
     with:
       container_image: iad.ocir.io/tnoff/ci-base-images:spellcheck
-      name: Markdown
 
-  # The interpreter matrix comes from tox.ini (`tox -l`), the same pattern as
-  # the shared tox.yml and discord-bot, so adding or dropping a pyXY env there
-  # is the only edit needed. Inline for the same reason as `lint` below.
-  discover:
-    name: Discover tox environments
-    needs: metadata
-    if: needs.metadata.outputs.only != 'true'
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    outputs:
-      versions: ${{ steps.list.outputs.versions }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.x'
-
-      - name: Install tox
-        run: pip install --quiet tox
-
-      - name: List environments
-        id: list
-        run: |
-          python3 - <<'PYEOF'
-          import json, os, re, subprocess
-
-          out = subprocess.run(['tox', '-l'], capture_output=True, text=True, check=True)
-          versions = []
-          for env in out.stdout.split():
-              m = re.fullmatch(r'py(\d)(\d+)', env)
-              if m:
-                  versions.append(f'{m.group(1)}.{m.group(2)}')
-          if not versions:
-              raise SystemExit('No py<X><Y> envs found via `tox -l`')
-          print(f'versions={versions}')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as fh:
-              fh.write(f'versions={json.dumps(versions)}\n')
-          PYEOF
-
-  # INLINE, not tnoff/github-workflows tox.yml. The matrix still comes from
-  # tox.ini via `discover` above.
-  #
-  # That reusable workflow cannot run here: the pyXY envs are lint-only
-  # (skip_install, pylint + bandit; a one-file operational daemon with no test
-  # suite by design), so it would try to upload a coverage.xml that is never
-  # produced, with if-no-files-found: error, and diff-cover has nothing to read.
-  #
-  # Adding a lint-only mode to the shared workflow was considered and rejected:
-  # this is the only such repo in the fleet, so it would be shared surface for
-  # N=1. Promote it if a second repo ever needs it.
-  lint:
-    name: Lint (${{ matrix.python }})
-    needs: [metadata, discover]
-    if: needs.metadata.outputs.only != 'true'
+  # One job per interpreter, in parallel. The versions are the `env_list` in tox.ini: keep the two in step.
+  test:
+    name: Lint and resolve (${{ matrix.python }})
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
     runs-on: ubuntu-26.04
     strategy:
+      # One failing interpreter should not hide the others.
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(needs.discover.outputs.versions) }}
-    permissions:
-      contents: read
+        python: ['3.13', '3.14', '3.15']
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # The pyXY envs are lint-only (skip_install; pylint and bandit on the one-file daemon, no test suite, so no
+      # coverage to check). pylint treats `oci` as an ignored module (.pylintrc), so the SDKs are never installed.
+      - name: Lint
+        uses: tnoff/github-workflows/actions/tox@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-tox-v1.0.0
         with:
-          python-version: ${{ matrix.python }}
+          python_version: ${{ matrix.python }}
+          # This workflow only runs on pull_request, and a cache saved by a PR is readable by that PR alone.
+          # scheduled.yml's `tox` job is the one place that saves; PRs restore from it.
+          cache_save_on_pull_request: 'false'
 
-      - name: Install tox
-        run: pip install --quiet tox
-
-      - name: Run tox
-        env:
-          PYTHON_VERSION: ${{ matrix.python }}
-        run: tox -e "py${PYTHON_VERSION//./}"
-
-  # INLINE, and there is no template for this anywhere in github-workflows.
-  #
-  # Resolves the full runtime dependency tree without installing anything. tox
-  # above is lint-only (skip_install = true), so nothing else in CI ever runs
-  # pip's resolver against the pinned deps -- which is how a kubernetes/oci-cli
-  # PyYAML conflict once merged undetected. `--dry-run` raises
-  # ResolutionImpossible on any unsatisfiable pin set.
-  #
-  # This is the job the renovate.json packageRules exist to complement: oci and
-  # oci-cli are grouped so they move together, and kubernetes is held at
-  # <=36.0.0 for exactly the PyYAML conflict above. Dropping this check would
-  # leave those rules as the only guard, with nothing verifying them.
-  #
-  # pip is upgraded first: --dry-run needs pip>=22.2.
-  deps:
-    name: Resolve dependencies (${{ matrix.python }})
-    needs: [metadata, discover]
-    if: needs.metadata.outputs.only != 'true'
-    runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.discover.outputs.versions) }}
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-
+      # Resolves the full runtime dependency tree without installing anything. tox above is lint-only
+      # (skip_install), so nothing else in CI ever runs pip's resolver against the pinned deps -- which is how a
+      # kubernetes/oci-cli PyYAML conflict once merged undetected. `--dry-run` raises ResolutionImpossible on any
+      # unsatisfiable pin set. It is what the renovate.json rules (oci and oci-cli grouped, kubernetes held at
+      # <=36.0.0) exist to complement. pip is upgraded first: --dry-run needs pip>=22.2.
       - name: Resolve the pin set without installing
         run: |
           pip install --quiet --upgrade pip
@@ -206,12 +144,11 @@ jobs:
 
   bump-version:
     name: Bump version
-    # NOTE: '^renovate/', NOT '^renovate/dev-' as everywhere else in the fleet.
-    # This repo's GitLab rule was deliberately broader -- every Renovate MR
-    # merges as its own taggable version here. Narrowing it to dev- would
-    # silently stop cutting releases for most updates. The one exception is
-    # 'renovate/ci-' (renovate.json): workflow-only updates ship nothing.
-    if: startsWith(github.head_ref, 'renovate/') && !startsWith(github.head_ref, 'renovate/ci-')
+    # The dev- prefix comes from the shared python preset and is load-bearing: it is what decides whether an
+    # update bumps VERSION, writes a changelog fragment, and therefore cuts a release. Runtime dependencies (oci,
+    # oci-cli, kubernetes) are dev-; the combined `ci tooling` update (actions, workflow pins) is test- and ships
+    # nothing.
+    if: startsWith(github.head_ref, 'renovate/dev-')
     permissions:
       contents: write
     uses: tnoff/github-workflows/.github/workflows/bump-version.yml@7e08d473b47ec1055b5cbfd39d841acd8112ec1c  # bump-version-v1.1.2
@@ -221,54 +158,33 @@ jobs:
       app_client_id: ${{ secrets.CI_APP_CLIENT_ID }}
       app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
 
-  # Catches a `uses:` whose inputs or secrets no longer match the pinned callee.
-  # That mismatch fails the calling workflow at STARTUP -- no job is created, no
-  # check reports, and no `workflow_run` event fires -- so neither this checks
-  # list nor notify-failure.yml can see it. It is how one upstream secret rename
-  # left `Release` dead in nine repos for five days in September 2026.
-  contracts:
-    name: Workflow contracts
-    needs: metadata
-    if: needs.metadata.outputs.only != 'true'
-    uses: tnoff/github-workflows/.github/workflows/check-workflow-contracts.yml@adea087c43d56fd13d5b1abf2d5f2ba3e695784d  # check-workflow-contracts-v1.0.0
-
   result:
     name: CI result
     # The stable name for the branch ruleset to require.
     #
-    # Requiring the individual jobs by name does not gate anything: GitHub
-    # scores a `skipped` required check as SUCCESS, and every shared workflow
-    # here carries an `allow_fork_prs` gate that can skip its only job.
+    # Requiring the individual jobs by name does not gate anything: GitHub scores a `skipped` required check as
+    # SUCCESS, and the spellcheck workflow carries an `allow_fork_prs` gate that can skip its only job.
     #
-    # This job always runs and its name never changes, so the ruleset requires
-    # exactly one context and the jobs underneath stay free to change.
+    # This job always runs and its name never changes, so the ruleset requires exactly one context and the
+    # jobs underneath stay free to change.
     if: always()
-    needs: [secrets, spellcheck, discover, lint, deps, contracts, metadata]
+    needs: [changes, checks, spellcheck, test]
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     steps:
       - name: Summarise
         run: |
-          echo "secrets:    ${{ needs.secrets.result }}"
-          echo "metadata:  ${{ needs.metadata.result }}"
+          echo "changes:    ${{ needs.changes.result }}"
+          echo "checks:     ${{ needs.checks.result }}"
           echo "spellcheck: ${{ needs.spellcheck.result }}"
-          echo "discover:   ${{ needs.discover.result }}"
-          echo "lint:       ${{ needs.lint.result }}"
-          echo "deps:       ${{ needs.deps.result }}"
-          echo "contracts:  ${{ needs.contracts.result }}"
+          echo "test:       ${{ needs.test.result }}"
 
       - name: Fail if any job failed
-        # `skipped` is deliberately allowed: with allow_fork_prs false a fork
-        # PR skips the cascade, which is the intended outcome, not a failure.
+        # `skipped` is deliberately allowed: a PR that touches no source skips the tests, which is the intended outcome.
         if: >-
-          needs.secrets.result == 'failure' || needs.secrets.result == 'cancelled' ||
+          needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
+          needs.checks.result == 'failure' || needs.checks.result == 'cancelled' ||
           needs.spellcheck.result == 'failure' || needs.spellcheck.result == 'cancelled' ||
-          needs.discover.result == 'failure' || needs.discover.result == 'cancelled' ||
-          needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
-          needs.deps.result == 'failure' || needs.deps.result == 'cancelled' ||
-          needs.contracts.result == 'failure' || needs.contracts.result == 'cancelled' ||
-          needs.metadata.result == 'failure' || needs.metadata.result == 'cancelled'
+          needs.test.result == 'failure' || needs.test.result == 'cancelled'
         run: |
           echo "::error::One or more CI jobs did not pass."
           exit 1
