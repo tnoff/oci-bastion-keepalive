@@ -19,7 +19,7 @@ Three workflow files in `.github/workflows/`, plus the fleet failure notifier:
   the workflow contracts check when `.github/` changes. The secret scan always runs.
 - `cd.yml` runs on pushes to `main`. A push that changes `VERSION` is a release: one job folds the changelog
   fragments, tags, creates the GitHub release and asks fleet-mirror to mirror the repo (every push is mirrored).
-  The docs are published when `docs/`, `mkdocs.yml` or `catalog-info.yaml` changed.
+  The docs are published when `docs/`, `mkdocs.yml`, `catalog-info.yaml` or the root `README.md` (symlinked into `docs/`) changed.
 - `scheduled.yml` runs weekly, and by hand from the Actions tab: Renovate, stale-branch pruning, and lint plus a
   dry-run dependency resolve on every interpreter. A manual run does Renovate only, unless you tick branch
   cleanup or set `tox`.
