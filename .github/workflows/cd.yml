@@ -51,7 +51,8 @@ jobs:
       # head is not in the clone (a force push) does everything.
       #
       #   release  VERSION changed: the merge is a release, so fold, tag and release it.
-      #   docs     docs/, mkdocs.yml or catalog-info.yaml changed: publish the TechDocs.
+      #   docs     docs/, mkdocs.yml, catalog-info.yaml or a root page docs/ symlinks to
+      #            (README) changed: publish the TechDocs.
       - name: Scope of the push
         id: scope
         env:
@@ -68,7 +69,7 @@ jobs:
             if printf '%s\n' "${files}" | grep -qxF 'VERSION'; then
               release=true
             fi
-            if printf '%s\n' "${files}" | grep -qE '^(docs/|mkdocs\.yml$|catalog-info\.yaml$)'; then
+            if printf '%s\n' "${files}" | grep -qE '^(docs/|mkdocs\.yml$|catalog-info\.yaml$|README\.md$)'; then
               docs=true
             fi
           fi
